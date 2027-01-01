@@ -82,6 +82,7 @@ jobs:
         got=""
         for base in \
           "https://mirrors.aliyun.com/openeuler/openEuler-$rel/virtual_machine_img/$arch" \
+          "https://mirrors.tencent.com/openeuler/openEuler-$rel/virtual_machine_img/$arch" \
           "https://repo.openeuler.org/openEuler-$rel/virtual_machine_img/$arch" \
           ; do
           echo "::group::trying $base"
