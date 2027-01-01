@@ -43,18 +43,11 @@ Each image is uploaded together with its upstream `.sha256sum`, and the
 sync job verifies the digest before uploading, so an asset here either
 matches upstream exactly or never gets published.
 
-| Release | Arches |
-|---------|--------|
-| 26.09 | `x86_64`, `aarch64` |
-| 25.09 | `x86_64`, `aarch64`, `riscv64` |
-| 24.03-LTS-SP4 | `x86_64`, `aarch64`, `loongarch64` |
-| 22.03-LTS-SP4 | `x86_64`, `aarch64` |
-
 Asset names keep the upstream filename, including the `.qcow2.xz` suffix,
 so the builder picks the right decompress path:
 `openEuler-<release>-<arch>.qcow2.xz`.
 
-See the [releases](../../releases) page for the authoritative list.
+See the [releases](../../releases) page for what is there.
 
 ## How the builders use it
 
@@ -69,28 +62,30 @@ talks to upstream at build time; `openeuler-builder`'s
 `hooks/vm_postBuild.sh` keeps it on `repo.openeuler.org` (the file says
 why a faster mirror was tried and dropped).
 
-## Adding or refreshing an image
+## How a new openEuler release gets here
 
-The published release images are immutable -- `openEuler-25.09` stays
-`openEuler-25.09` -- so a sync only has to be repeated when a NEW
-release/arch is added.
+By itself. `openeuler-builder` starts the **Sync upstream images** workflow
+once a day (its `.github/workflows/archive.yml`), and `plan.py` compares
+upstream with the release here. Mirrored is, for every architecture upstream
+has an image for:
 
-1. Add the `{ release, arch }` pair to the matrix in
-   `.github/workflows/sync.yml`.
-2. Run the **Sync upstream images** workflow (`workflow_dispatch`) with the
-   release tag to publish under (`v1.0.0`, see below). It downloads from
-   upstream, verifies the `.sha256sum`, and uploads both files as release
-   assets. Images already on the release are skipped, so only the new
-   pairs download anything.
-3. Point the builder conf's `VM_VHD_LINK` at the new asset.
+- the newest release of each line that is here already (with 24.03-LTS-SP4
+  here, 24.03-LTS-SP5 is next), and
+- a release newer than everything here.
 
-Keep publishing under `v1.0.0`. `openeuler-builder`'s upstream watcher
-derives a new release's confs from the previous release's by swapping the
-version inside the asset NAME; the tag in the URL is copied unchanged. A
-new release therefore makes that watcher fail its URL check (HTTP 404 on
-the asset here) until step 2 has run -- that failure is the reminder to
-sync. It also fails when upstream drops an arch the previous release had
-(26.09 has no riscv64); land those confs by hand.
+Published images are immutable, so an image that is here is never fetched
+again. To start a sync by hand, run the workflow (`workflow_dispatch`). An
+older line that is not here (20.03-LTS, 24.09, ...) is not picked up: upload
+one of its images with its `.sha256sum` by hand, and the line is followed
+from then on.
+
+The sync runs about 12 hours before `openeuler-builder`'s upstream watcher.
+The watcher derives a new release's confs from the previous release's by
+swapping the version inside the asset NAME; the tag in the URL is copied
+unchanged, so everything stays under `v1.0.0`. When an image is not here the
+watcher fails its URL check (HTTP 404): look at the last sync run then. It
+also fails when upstream drops an arch the previous release had (26.09 has no
+riscv64); land those confs by hand.
 
 ## License / provenance
 

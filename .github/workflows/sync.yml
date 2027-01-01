@@ -4,88 +4,63 @@ name: Sync upstream images
 # so the builders download them from GitHub (same cloud as the runners)
 # instead of from a rate-limited upstream. See README.md for the numbers.
 #
-# Run this once per image set: the published release images are immutable
-# (openEuler-25.09 stays openEuler-25.09), so a sync only has to be
-# repeated when a NEW release/arch is added to the matrix below. Re-running
-# is cheap: every image already on the release is skipped, so only the new
-# matrix entries download anything.
+# Started every day by openeuler-builder (.github/workflows/archive.yml), or
+# by hand. plan.py finds the images that are not on the release yet, so a new
+# openEuler release needs no edit here. A day without one downloads nothing.
 
 on:
+  # No `schedule:` here: GitHub switches schedules off in a public repo that
+  # had no activity for 60 days, and this repo often has none for longer.
+  repository_dispatch:
+    types: [sync]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag to publish the images under"
-        required: true
-        default: "v1.0.0"
 
 permissions:
   contents: write
 
-jobs:
-  create-release:
-    runs-on: ubuntu-24.04
-    steps:
-    - name: Create the release if it does not exist
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        tag="${{ inputs.tag }}"
-        if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-          echo "release $tag already exists, reusing it"
-        else
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
-            --title "$tag" \
-            --notes "Re-hosted openEuler VM images (unmodified). See README.md."
-        fi
+# Two runs at once would upload the same image twice.
+concurrency:
+  group: sync
+  cancel-in-progress: false
 
-  sync:
-    # Serialized behind create-release so the parallel uploads below never
-    # race to create the same release.
-    needs: create-release
+env:
+  TAG: v1.0.0 # never another one, README.md says why
+
+jobs:
+  plan:
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-        # 26.09 publishes x86_64 + aarch64 VM images only: on 2026-10-01
-        # openEuler-26.09/virtual_machine_img/ lists exactly those two
-        # directories (25.09 also had riscv64/).
-        - { release: "26.09",         arch: "x86_64" }
-        - { release: "26.09",         arch: "aarch64" }
-        - { release: "25.09",         arch: "x86_64" }
-        - { release: "25.09",         arch: "aarch64" }
-        - { release: "25.09",         arch: "riscv64" }
-        - { release: "24.03-LTS-SP4", arch: "x86_64" }
-        - { release: "24.03-LTS-SP4", arch: "aarch64" }
-        - { release: "24.03-LTS-SP4", arch: "loongarch64" }
-        - { release: "22.03-LTS-SP4", arch: "x86_64" }
-        - { release: "22.03-LTS-SP4", arch: "aarch64" }
-    name: ${{ matrix.release }} ${{ matrix.arch }}
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
     steps:
-    - name: Skip an image that is already published
-      id: have
+    - uses: actions/checkout@v7
+
+    - name: Test plan.py
+      run: python3 -m unittest -v test_plan
+
+    - name: Find the images that are not on the release yet
+      id: plan
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
         set -e
-        file="openEuler-${{ matrix.release }}-${{ matrix.arch }}.qcow2.xz"
-        # The published images are immutable, so an asset already on the
-        # release is final. Re-fetching it would cost ~15 minutes per image
-        # from the rate-limited upstream, and the --clobber re-upload below
-        # would delete the live asset first, so a builder downloading it in
-        # that window gets a 404. Skipping makes a re-run add only what is
-        # missing. Both files must be fully uploaded to count: a run that
-        # died mid-upload leaves a non-"uploaded" asset, which is redone.
-        have=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/${{ inputs.tag }}" \
-               --jq '.assets[] | select(.state == "uploaded") | .name')
-        if printf '%s\n' "$have" | grep -qxF "$file" \
-           && printf '%s\n' "$have" | grep -qxF "$file.sha256sum"; then
-          echo "$file is already published under ${{ inputs.tag }}, skipping"
-          echo "skip=true" >> "$GITHUB_OUTPUT"
-        fi
+        # A run that died in the middle of an upload leaves an asset that is
+        # not "uploaded"; it does not count, so it is done again.
+        gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+          --jq '.assets[] | select(.state == "uploaded") | .name' > assets.txt
+        images=$(python3 plan.py < assets.txt)
+        echo "images=$images" | tee -a "$GITHUB_OUTPUT"
 
+  sync:
+    needs: plan
+    if: needs.plan.outputs.images != '[]'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.images) }}
+    name: ${{ matrix.release }} ${{ matrix.arch }}
+    steps:
     - name: Download from upstream
-      if: steps.have.outputs.skip != 'true'
       run: |
         set -e
         rel="${{ matrix.release }}"
@@ -102,7 +77,7 @@ jobs:
         #     throttles concurrency. That is also why the builder's own
         #     8-thread download of this very file swung between 3m50s and
         #     22m11s across two runs.
-        # This job runs once per image set, so slow-but-reliable wins.
+        # Every image is fetched only once, so slow-but-reliable wins.
         UA="anyvm-org/openeuler-archive (+https://github.com/anyvm-org/openeuler-archive)"
         got=""
         for base in \
@@ -144,7 +119,6 @@ jobs:
         ls -lh "$file"
 
     - name: Verify checksum
-      if: steps.have.outputs.skip != 'true'
       run: |
         set -e
         file="$(cat .assetname)"
@@ -154,11 +128,20 @@ jobs:
         sha256sum -c "$file.sha256sum"
 
     - name: Upload as a release asset
-      if: steps.have.outputs.skip != 'true'
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
         set -e
         file="$(cat .assetname)"
-        gh release upload "${{ inputs.tag }}" "$file" "$file.sha256sum" \
-          --clobber --repo "$GITHUB_REPOSITORY"
+        # "Re-run failed jobs" on an older run comes with that run's list, and
+        # a later run may have uploaded the image since then.
+        assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+          --jq '.assets[] | select(.state == "uploaded") | .name')
+        if grep -qxF "$file" <<< "$assets"; then
+          echo "$file is there already"
+          exit 0
+        fi
+        # The image last: once it is there, plan.py takes the pair as done.
+        for f in "$file.sha256sum" "$file"; do
+          gh release upload "$TAG" "$f" --clobber --repo "$GITHUB_REPOSITORY"
+        done
